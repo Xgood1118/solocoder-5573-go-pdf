@@ -477,7 +477,10 @@ func (p *Processor) extractTextSimple(input []byte) (string, error) {
 
 func (p *Processor) OCR(input []byte, lang string, pages []int) (*OCRResult, error) {
 	if p.tesseractPath == "" {
-		return nil, apperr.OCR("tesseract not available", nil)
+		return nil, apperr.BackendUnavailable("tesseract not installed. Please install tesseract with eng+chi_sim language packs (https://github.com/tesseract-ocr/tesseract)")
+	}
+	if len(input) == 0 {
+		return nil, apperr.InvalidParams("empty input pdf")
 	}
 	if lang == "" {
 		lang = "eng+chi_sim"

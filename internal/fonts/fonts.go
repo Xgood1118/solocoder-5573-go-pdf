@@ -50,63 +50,89 @@ func NewManager(cfg config.FontsConfig) *Manager {
 }
 
 func (m *Manager) Load() error {
-	if err := utils.EnsureDir(m.cfg.Dir); err != nil {
-		return err
+	dirs := make([]string, 0, 6)
+	if m.cfg.Dir != "" {
+		dirs = append(dirs, m.cfg.Dir)
 	}
-	_ = filepath.Walk(m.cfg.Dir, func(path string, fi os.FileInfo, err error) error {
-		if err != nil || fi.IsDir() {
-			return err
+	systemDirs := []string{
+		`C:\Windows\Fonts`,
+		`C:\Windows\Fonts\`,
+		"/System/Library/Fonts",
+		"/Library/Fonts",
+		"/usr/share/fonts",
+		"/usr/local/share/fonts",
+		os.Getenv("HOME") + "/.fonts",
+		os.Getenv("LOCALAPPDATA") + `\Microsoft\Windows\Fonts`,
+	}
+	for _, d := range systemDirs {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+			dirs = append(dirs, d)
 		}
-		ext := strings.ToLower(filepath.Ext(fi.Name()))
-		if ext != ".ttf" && ext != ".otf" && ext != ".ttc" {
+	}
+	for _, dir := range dirs {
+		_ = utils.EnsureDir(dir)
+		_ = filepath.Walk(dir, func(path string, fi os.FileInfo, err error) error {
+			if err != nil || fi.IsDir() {
+				return err
+			}
+			ext := strings.ToLower(filepath.Ext(fi.Name()))
+			if ext != ".ttf" && ext != ".otf" && ext != ".ttc" {
+				return nil
+			}
+			name := strings.TrimSuffix(fi.Name(), ext)
+			m.mu.RLock()
+			if _, ok := m.fonts[name]; ok {
+				m.mu.RUnlock()
+				return nil
+			}
+			m.mu.RUnlock()
+			style := StyleRegular
+			lower := strings.ToLower(name)
+			family := name
+			switch {
+			case strings.Contains(lower, "bold") && strings.Contains(lower, "italic"):
+				style = StyleBoldItalic
+				family = strings.ReplaceAll(lower, "bold", "")
+				family = strings.ReplaceAll(family, "italic", "")
+			case strings.Contains(lower, "bold"):
+				style = StyleBold
+				family = strings.ReplaceAll(lower, "bold", "")
+			case strings.Contains(lower, "italic"):
+				style = StyleItalic
+				family = strings.ReplaceAll(lower, "italic", "")
+			}
+			family = strings.Trim(family, " -_")
+			family = strings.Title(family)
+			data, rerr := ioutil.ReadFile(path)
+			if rerr != nil {
+				return nil
+			}
+			isCJK := detectCJK(data)
+			info := &FontInfo{
+				Name:   name,
+				Family: family,
+				Style:  style,
+				Path:   path,
+				IsCJK:  isCJK,
+				Data:   data,
+			}
+			m.mu.Lock()
+			m.fonts[name] = info
+			if _, ok := m.families[family]; !ok {
+				m.families[family] = make(map[FontStyle]*FontInfo)
+			}
+			m.families[family][style] = info
+			m.mu.Unlock()
+			logger.Debug("font loaded", map[string]interface{}{
+				"name":   name,
+				"family": family,
+				"style":  style,
+				"cjk":    isCJK,
+				"dir":    dir,
+			})
 			return nil
-		}
-		name := strings.TrimSuffix(fi.Name(), ext)
-		style := StyleRegular
-		lower := strings.ToLower(name)
-		family := name
-		switch {
-		case strings.Contains(lower, "bold") && strings.Contains(lower, "italic"):
-			style = StyleBoldItalic
-			family = strings.ReplaceAll(lower, "bold", "")
-			family = strings.ReplaceAll(family, "italic", "")
-		case strings.Contains(lower, "bold"):
-			style = StyleBold
-			family = strings.ReplaceAll(lower, "bold", "")
-		case strings.Contains(lower, "italic"):
-			style = StyleItalic
-			family = strings.ReplaceAll(lower, "italic", "")
-		}
-		family = strings.Trim(family, " -_")
-		family = strings.Title(family)
-		data, rerr := ioutil.ReadFile(path)
-		if rerr != nil {
-			return nil
-		}
-		isCJK := detectCJK(data)
-		info := &FontInfo{
-			Name:   name,
-			Family: family,
-			Style:  style,
-			Path:   path,
-			IsCJK:  isCJK,
-			Data:   data,
-		}
-		m.mu.Lock()
-		m.fonts[name] = info
-		if _, ok := m.families[family]; !ok {
-			m.families[family] = make(map[FontStyle]*FontInfo)
-		}
-		m.families[family][style] = info
-		m.mu.Unlock()
-		logger.Debug("font loaded", map[string]interface{}{
-			"name":   name,
-			"family": family,
-			"style":  style,
-			"cjk":    isCJK,
 		})
-		return nil
-	})
+	}
 	return nil
 }
 

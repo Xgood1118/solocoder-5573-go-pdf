@@ -117,7 +117,7 @@ func (e *Engine) Convert(ctx context.Context, html []byte, opts Options) ([]byte
 			}
 		}
 		if !c.Available() {
-			return nil, apperr.BackendUnavailable("no html2pdf backends available")
+			return nil, apperr.BackendUnavailable("no html2pdf backends available (chrome/wkhtmltopdf not installed). Install Google Chrome or wkhtmltopdf and restart server.")
 		}
 	}
 	logger.Info("html2pdf convert", map[string]interface{}{
@@ -125,6 +125,37 @@ func (e *Engine) Convert(ctx context.Context, html []byte, opts Options) ([]byte
 		"size":    len(html),
 	})
 	return c.Convert(ctx, html, opts)
+}
+
+func (e *Engine) ConvertFile(ctx context.Context, urlOrPath string, opts Options) ([]byte, error) {
+	if opts.Backend == "" {
+		opts.Backend = Backend(e.cfg.DefaultBackend)
+	}
+	c, ok := e.converters[opts.Backend]
+	if !ok {
+		return nil, apperr.BadRequest("unknown backend: " + string(opts.Backend))
+	}
+	if !c.Available() {
+		for b, cc := range e.converters {
+			if cc.Available() {
+				logger.Warn("backend unavailable, fallback", map[string]interface{}{
+					"requested": opts.Backend,
+					"fallback":  b,
+				})
+				opts.Backend = b
+				c = cc
+				break
+			}
+		}
+		if !c.Available() {
+			return nil, apperr.BackendUnavailable("no html2pdf backends available (chrome/wkhtmltopdf not installed). Install Google Chrome or wkhtmltopdf and restart server.")
+		}
+	}
+	logger.Info("html2pdf convertFile", map[string]interface{}{
+		"backend": opts.Backend,
+		"target":  urlOrPath,
+	})
+	return c.ConvertFile(ctx, urlOrPath, opts)
 }
 
 type ChromeConverter struct {
@@ -241,9 +272,29 @@ func NewWkhtmlConverter(cfg config.WkhtmltopdfConfig) *WkhtmlConverter {
 	return &WkhtmlConverter{cfg: cfg}
 }
 
+func (w *WkhtmlConverter) findWkhtmltopdf() string {
+	if w.cfg.Path != "" {
+		if _, err := exec.LookPath(w.cfg.Path); err == nil {
+			return w.cfg.Path
+		}
+	}
+	candidates := []string{
+		"wkhtmltopdf",
+		`C:\Program Files\wkhtmltopdf\bin\wkhtmltopdf.exe`,
+		`C:\Program Files (x86)\wkhtmltopdf\bin\wkhtmltopdf.exe`,
+		"/usr/local/bin/wkhtmltopdf",
+		"/usr/bin/wkhtmltopdf",
+	}
+	for _, p := range candidates {
+		if _, err := exec.LookPath(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
 func (w *WkhtmlConverter) Available() bool {
-	_, err := exec.LookPath(w.cfg.Path)
-	return err == nil
+	return w.findWkhtmltopdf() != ""
 }
 
 func (w *WkhtmlConverter) ConvertFile(ctx context.Context, urlOrHTML string, opts Options) ([]byte, error) {
@@ -269,8 +320,8 @@ func (w *WkhtmlConverter) Convert(ctx context.Context, html []byte, opts Options
 }
 
 func (w *WkhtmlConverter) convertURL(ctx context.Context, url string, opts Options) ([]byte, error) {
-	bin := w.cfg.Path
-	if _, err := exec.LookPath(bin); err != nil {
+	bin := w.findWkhtmltopdf()
+	if bin == "" {
 		return nil, apperr.BackendUnavailable("wkhtmltopdf not found")
 	}
 	_, outPath, err := utils.TempFile("wkpdf_", ".pdf")

@@ -433,9 +433,12 @@ func (s *Server) handleHTMLToPDF(c *gin.Context) {
 	var pdf []byte
 	var err error
 	if req.URL != "" {
-		cv, _ := s.html2pdf.GetBackend(opts.Backend)
-		pdf, err = cv.ConvertFile(ctx, req.URL, opts)
+		pdf, err = s.html2pdf.ConvertFile(ctx, req.URL, opts)
 	} else {
+		if strings.TrimSpace(req.HTML) == "" {
+			s.writeError(c, apperr.InvalidParams("html or url required"))
+			return
+		}
 		pdf, err = s.html2pdf.Convert(ctx, []byte(req.HTML), opts)
 	}
 	if err != nil {
@@ -530,8 +533,18 @@ func (s *Server) handleMerge(c *gin.Context) {
 	var req struct {
 		Files []string `json:"files"`
 	}
-	if err := c.Request.ParseMultipartForm(500 << 20); err != nil {
-		s.readJSON(c, &req)
+	var jsonInputs [][]byte
+	if c.ContentType() == "application/json" {
+		if err := s.readJSON(c, &req); err == nil && len(req.Files) > 0 {
+			for _, f := range req.Files {
+				b, dErr := decodeBase64(f)
+				if dErr == nil && len(b) > 0 {
+					jsonInputs = append(jsonInputs, b)
+				}
+			}
+		}
+	} else if err := c.Request.ParseMultipartForm(500 << 20); err != nil {
+		_ = s.readJSON(c, &req)
 	}
 	var inputs [][]byte
 	form := c.Request.MultipartForm
@@ -549,6 +562,13 @@ func (s *Server) handleMerge(c *gin.Context) {
 				}
 			}
 		}
+	}
+	if len(inputs) == 0 {
+		inputs = jsonInputs
+	}
+	if len(inputs) < 2 {
+		s.writeError(c, apperr.InvalidParams(fmt.Sprintf("need at least 2 pdfs, got %d", len(inputs))))
+		return
 	}
 	merged, err := s.ops.Merge(inputs)
 	if err != nil {
@@ -940,7 +960,10 @@ func (s *Server) handleBatchCreate(c *gin.Context) {
 		return
 	}
 	userID, _ := c.Get("user_id")
-	_ = userID
+	uid := ""
+	if userID != nil {
+		uid = userID.(string)
+	}
 	opts := batch.BatchOptions{
 		Concurrency: req.Concurrency,
 	}
@@ -952,6 +975,34 @@ func (s *Server) handleBatchCreate(c *gin.Context) {
 		s.writeError(c, err)
 		return
 	}
+	tplID := req.TemplateID
+	userIP, _ := c.Get("user_ip")
+	uip := ""
+	if userIP != nil {
+		uip = userIP.(string)
+	}
+	go func() {
+		genFn := func(data map[string]interface{}) ([]byte, error) {
+			greq := generators.GenerateRequest{
+				Mode:       generators.ModeHTMLTemplate,
+				TemplateID: tplID,
+				Data:       data,
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+			res, gerr := s.genSvc.Generate(ctx, greq, uid, uip)
+			if gerr != nil {
+				return nil, gerr
+			}
+			return res.PDF, nil
+		}
+		if rerr := s.batchMgr.Run(context.Background(), job.ID, genFn); rerr != nil {
+			logger.Warn("batch run failed", map[string]interface{}{
+				"job_id": job.ID,
+				"err":    rerr.Error(),
+			})
+		}
+	}()
 	s.writeJSON(c, gin.H{
 		"job_id":      job.ID,
 		"total":       job.Total,
@@ -980,8 +1031,35 @@ func (s *Server) handleBatchStatus(c *gin.Context) {
 
 func (s *Server) handleBatchRetry(c *gin.Context) {
 	id := c.Param("id")
+	job, ok := s.batchMgr.Get(id)
+	if !ok {
+		s.writeError(c, apperr.NotFound("batch job: "+id))
+		return
+	}
+	userID, _ := c.Get("user_id")
+	uid := ""
+	if userID != nil {
+		uid = userID.(string)
+	}
+	userIP, _ := c.Get("user_ip")
+	uip := ""
+	if userIP != nil {
+		uip = userIP.(string)
+	}
+	tplID := job.TemplateID
 	genFn := func(data map[string]interface{}) ([]byte, error) {
-		return nil, apperr.Internal("retry: generator not bound", nil)
+		greq := generators.GenerateRequest{
+			Mode:       generators.ModeHTMLTemplate,
+			TemplateID: tplID,
+			Data:       data,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		res, gerr := s.genSvc.Generate(ctx, greq, uid, uip)
+		if gerr != nil {
+			return nil, gerr
+		}
+		return res.PDF, nil
 	}
 	err := s.batchMgr.RetryFailed(c.Request.Context(), id, genFn)
 	if err != nil {

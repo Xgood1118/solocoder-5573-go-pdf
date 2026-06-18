@@ -177,15 +177,11 @@ func (p *PDFCore) GenerateFromURL(ctx context.Context, url string, optFns ...fun
 	for _, fn := range optFns {
 		fn(&opts)
 	}
-	cv, ok := p.html2pdf.GetBackend(opts.Backend)
-	if !ok {
-		return nil, apperr.BackendUnavailable("backend not available")
-	}
-	start := time.Now()
-	pdf, err := cv.ConvertFile(ctx, url, opts)
+	pdf, err := p.html2pdf.ConvertFile(ctx, url, opts)
 	if err != nil {
 		return nil, err
 	}
+	start := time.Now()
 	return &GenerateResult{
 		Filename:  "url.pdf",
 		Size:      len(pdf),

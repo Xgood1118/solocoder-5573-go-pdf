@@ -78,6 +78,14 @@ type Service struct {
 }
 
 func NewService(cfg *config.Config, tplEng *tpl.Engine, h2p *html2pdf.Engine, fm *fonts.Manager) *Service {
+	for id, t := range builtinTemplates {
+		var schema *tpl.TemplateSchema
+		if t.Schema != nil {
+			b, _ := json.Marshal(t.Schema)
+			_ = json.Unmarshal(b, &schema)
+		}
+		_ = tplEng.RegisterLayout(id, t.HTML, "", nil, schema)
+	}
 	return &Service{
 		cfg:       cfg,
 		templates: tplEng,
