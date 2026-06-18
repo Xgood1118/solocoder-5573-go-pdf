@@ -13,7 +13,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	apperr "github.com/pdfmaster/pdfcore/internal/errors"
 	"github.com/pdfmaster/pdfcore/internal/logger"
@@ -455,24 +458,158 @@ func (p *Processor) extractTextSimple(input []byte) (string, error) {
 	var text strings.Builder
 	inText := false
 	for i := 0; i < len(content); i++ {
-		if strings.HasPrefix(content[i:], "(") && inText {
-			end := strings.Index(content[i+1:], ")")
-			if end > 0 {
-				t := content[i+1 : i+1+end]
-				t = strings.ReplaceAll(t, "\\(", "(")
-				t = strings.ReplaceAll(t, "\\)", ")")
-				text.WriteString(t)
-				text.WriteString(" ")
+		if inText {
+			if i < len(content)-1 && content[i] == '(' {
+				end := findMatchingParen(content, i+1)
+				if end > i {
+					t := content[i+1 : end]
+					t = strings.ReplaceAll(t, "\\(", "(")
+					t = strings.ReplaceAll(t, "\\)", ")")
+					t = strings.ReplaceAll(t, "\\n", "\n")
+					t = strings.ReplaceAll(t, "\\r", "")
+					text.WriteString(t)
+					text.WriteString(" ")
+					i = end
+					continue
+				}
+			}
+			if i < len(content)-1 && content[i] == '<' {
+				end := strings.Index(content[i+1:], ">")
+				if end > 0 {
+					hex := content[i+1 : i+1+end]
+					hex = strings.ReplaceAll(hex, " ", "")
+					hex = strings.ReplaceAll(hex, "\n", "")
+					hex = strings.ReplaceAll(hex, "\r", "")
+					if decoded, ok := tryDecodeHexString(hex); ok {
+						text.WriteString(decoded)
+						text.WriteString(" ")
+					}
+					i = i + 1 + end
+					continue
+				}
 			}
 		}
-		if strings.HasPrefix(content[i:], "BT") {
+		if i < len(content)-1 && content[i] == 'B' && content[i+1] == 'T' {
 			inText = true
+			i++
+			continue
 		}
-		if strings.HasPrefix(content[i:], "ET") {
+		if i < len(content)-1 && content[i] == 'E' && content[i+1] == 'T' {
 			inText = false
+			i++
+			continue
 		}
 	}
-	return text.String(), nil
+	return strings.TrimSpace(text.String()), nil
+}
+
+func findMatchingParen(s string, start int) int {
+	depth := 1
+	for i := start; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == '(' {
+			depth++
+		} else if s[i] == ')' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func tryDecodeHexString(hex string) (string, bool) {
+	if len(hex) == 0 || len(hex)%2 != 0 {
+		return "", false
+	}
+	raw := make([]byte, len(hex)/2)
+	for i := 0; i < len(hex); i += 2 {
+		v, perr := strconv.ParseUint(hex[i:i+2], 16, 8)
+		if perr != nil {
+			return "", false
+		}
+		raw[i/2] = byte(v)
+	}
+	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+		decoded := utf16.Decode(bytesToUint16(raw[2:]))
+		return string(decoded), true
+	}
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		decoded := utf16.Decode(bytesToUint16LE(raw[2:]))
+		return string(decoded), true
+	}
+	if hasNonASCII(raw) {
+		if len(raw) >= 2 {
+			decoded := utf16.Decode(bytesToUint16BE(raw))
+			if looksLikeValidText(decoded) {
+				return string(decoded), true
+			}
+		}
+		if utf8.Valid(raw) && looksLikeValidUTF8(raw) {
+			return string(raw), true
+		}
+	}
+	return string(raw), true
+}
+
+func bytesToUint16(b []byte) []uint16 {
+	if len(b)%2 != 0 {
+		b = append(b, 0)
+	}
+	out := make([]uint16, len(b)/2)
+	for i := 0; i < len(b); i += 2 {
+		out[i/2] = uint16(b[i])<<8 | uint16(b[i+1])
+	}
+	return out
+}
+
+func bytesToUint16BE(b []byte) []uint16 { return bytesToUint16(b) }
+
+func bytesToUint16LE(b []byte) []uint16 {
+	if len(b)%2 != 0 {
+		b = append(b, 0)
+	}
+	out := make([]uint16, len(b)/2)
+	for i := 0; i < len(b); i += 2 {
+		out[i/2] = uint16(b[i+1])<<8 | uint16(b[i])
+	}
+	return out
+}
+
+func hasNonASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeValidText(runes []rune) bool {
+	valid := 0
+	for _, r := range runes {
+		if r == 0 {
+			continue
+		}
+		if (r >= 0x20 && r <= 0x7E) || (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3000 && r <= 0x303F) || (r >= 0xFF00 && r <= 0xFFEF) || r == '\n' || r == '\t' || r == '.' || r == ',' || r == ':' || r == '-' {
+			valid++
+		}
+	}
+	return len(runes) > 0 && float64(valid)/float64(len(runes)) > 0.6
+}
+
+func looksLikeValidUTF8(b []byte) bool {
+	valid := 0
+	for _, r := range string(b) {
+		if (r >= 0x20 && r <= 0x7E) || (r >= 0x4E00 && r <= 0x9FFF) || r == '\n' || r == '\t' {
+			valid++
+		}
+	}
+	return len(b) > 0 && float64(valid)/float64(len([]rune(string(b)))) > 0.5
 }
 
 func (p *Processor) OCR(input []byte, lang string, pages []int) (*OCRResult, error) {

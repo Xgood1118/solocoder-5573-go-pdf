@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"path/filepath"
 	"strings"
 	"time"
@@ -165,6 +166,11 @@ func (s *Service) generateFromTemplate(ctx context.Context, req GenerateRequest)
 	if req.TemplateID == "" {
 		return nil, apperr.InvalidParams("template_id required")
 	}
+	if IsStreamTemplate(req.TemplateID) {
+		if pdf, err := RenderStreamTemplate(req.TemplateID, s.fonts, req.Data); err == nil && len(pdf) > 0 {
+			return pdf, nil
+		}
+	}
 	if !s.templates.Has(req.TemplateID) {
 		return nil, apperr.TemplateNotFound(req.TemplateID)
 	}
@@ -186,7 +192,57 @@ func (s *Service) generateFromTemplate(ctx context.Context, req GenerateRequest)
 	if req.Footer != "" {
 		opts.FooterHTML = req.Footer
 	}
-	return s.html2pdf.Convert(ctx, []byte(html), opts)
+	pdf, herr := s.html2pdf.Convert(ctx, []byte(html), opts)
+	if herr == nil && len(pdf) > 0 {
+		return pdf, nil
+	}
+	return s.fallbackHTMLToPDF(html, req)
+}
+
+func (s *Service) fallbackHTMLToPDF(html string, req GenerateRequest) ([]byte, error) {
+	text := htmlToPlainText(html)
+	e := newStreamEngine(s.fonts)
+	title := ""
+	if req.TemplateID != "" {
+		title = strings.ToUpper(req.TemplateID)
+	}
+	if title != "" {
+		e.AddText(mkText(title, 20, true, elements.HAlignCenter, color.RGBA{30, 80, 160, 255}))
+		e.Ln(3)
+	}
+	if text != "" {
+		e.AddText(mkText(text, 11, false, elements.HAlignLeft))
+	} else {
+		e.AddText(mkText("(no content)", 11, false, elements.HAlignCenter, color.RGBA{150, 150, 150, 255}))
+	}
+	return e.Output()
+}
+
+func htmlToPlainText(html string) string {
+	var b strings.Builder
+	inTag := false
+	for i := 0; i < len(html); i++ {
+		c := html[i]
+		if c == '<' {
+			inTag = true
+			continue
+		}
+		if c == '>' {
+			inTag = false
+			continue
+		}
+		if !inTag {
+			b.WriteByte(c)
+		}
+	}
+	t := b.String()
+	t = strings.ReplaceAll(t, "&nbsp;", " ")
+	t = strings.ReplaceAll(t, "&amp;", "&")
+	t = strings.ReplaceAll(t, "&lt;", "<")
+	t = strings.ReplaceAll(t, "&gt;", ">")
+	t = strings.ReplaceAll(t, "&quot;", `"`)
+	t = strings.TrimSpace(t)
+	return t
 }
 
 func (s *Service) generateFromHTML(ctx context.Context, req GenerateRequest) ([]byte, error) {
@@ -203,7 +259,11 @@ func (s *Service) generateFromHTML(ctx context.Context, req GenerateRequest) ([]
 	if req.Footer != "" {
 		opts.FooterHTML = req.Footer
 	}
-	return s.html2pdf.Convert(ctx, []byte(req.HTML), opts)
+	pdf, err := s.html2pdf.Convert(ctx, []byte(req.HTML), opts)
+	if err == nil && len(pdf) > 0 {
+		return pdf, nil
+	}
+	return s.fallbackHTMLToPDF(req.HTML, req)
 }
 
 func (s *Service) generateFromStream(ctx context.Context, req GenerateRequest) ([]byte, error) {

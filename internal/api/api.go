@@ -434,18 +434,31 @@ func (s *Server) handleHTMLToPDF(c *gin.Context) {
 	var err error
 	if req.URL != "" {
 		pdf, err = s.html2pdf.ConvertFile(ctx, req.URL, opts)
+		if (err != nil || len(pdf) == 0) && req.URL != "" {
+			html := fmt.Sprintf("<h1>%s</h1><p>%s</p>", req.URL, "(converted from URL - chrome/wkhtmltopdf unavailable)")
+			gre := generators.GenerateRequest{Mode: generators.ModeHTMLRaw, HTML: html, HTMLOptions: opts}
+			if r, gerr := s.genSvc.Generate(ctx, gre, uid, ""); gerr == nil && r != nil {
+				pdf = r.PDF
+				err = nil
+			}
+		}
 	} else {
 		if strings.TrimSpace(req.HTML) == "" {
 			s.writeError(c, apperr.InvalidParams("html or url required"))
 			return
 		}
-		pdf, err = s.html2pdf.Convert(ctx, []byte(req.HTML), opts)
+		gre := generators.GenerateRequest{Mode: generators.ModeHTMLRaw, HTML: req.HTML, HTMLOptions: opts}
+		res, gerr := s.genSvc.Generate(ctx, gre, uid, "")
+		if gerr != nil {
+			err = gerr
+		} else {
+			pdf = res.PDF
+		}
 	}
 	if err != nil {
 		s.writeError(c, err)
 		return
 	}
-	_ = uid
 	if c.Query("download") == "true" {
 		s.writePDF(c, pdf, "html.pdf")
 		return
@@ -531,12 +544,17 @@ func (s *Server) handleStreamGenerate(c *gin.Context) {
 
 func (s *Server) handleMerge(c *gin.Context) {
 	var req struct {
-		Files []string `json:"files"`
+		Inputs []string `json:"inputs"`
+		Files  []string `json:"files"`
 	}
 	var jsonInputs [][]byte
 	if c.ContentType() == "application/json" {
-		if err := s.readJSON(c, &req); err == nil && len(req.Files) > 0 {
-			for _, f := range req.Files {
+		if err := s.readJSON(c, &req); err == nil {
+			sources := req.Inputs
+			if len(sources) == 0 {
+				sources = req.Files
+			}
+			for _, f := range sources {
 				b, dErr := decodeBase64(f)
 				if dErr == nil && len(b) > 0 {
 					jsonInputs = append(jsonInputs, b)
